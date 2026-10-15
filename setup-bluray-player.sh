@@ -1,18 +1,15 @@
 #!/bin/bash
 #
-# Blu-ray player setup (distrobox + mpv + optional MakeMKV).
-# Free backend: libaacs + KEYDB. MakeMKV backend: libmmbd.
+# Blu-ray player setup (distrobox + mpv + MakeMKV libmmbd).
 # No base OS changes.
 
 set -euo pipefail
 
 # Defaults
-CONTAINER_NAME="bazzite-bluray"
+CONTAINER_NAME="bluray-player"
 IMAGE="registry.fedoraproject.org/fedora-toolbox:44"
-BACKEND="free"
-SETUP_KEYS_ONLY=false
 FORCE_RECREATE=false
-MAKEMKV_VER="1.18.4" # Update as needed from https://www.makemkv.com/download/ or forum
+MAKEMKV_VER="2.0.0" # Update as needed from https://www.makemkv.com/download/ or forum
 
 # Helpers
 print_help() {
@@ -22,12 +19,10 @@ Usage: $0 [OPTIONS]
 Options:
   --container-name NAME   (default: $CONTAINER_NAME)
   --image IMAGE           (default: $IMAGE)
-  --backend free|makemkv  (default: free; makemkv installs+activates MakeMKV)
-  --setup-keys-only       Refresh KEYDB only
   --force-recreate        Nuke container
   --help
 
-Re-run is safe/idempotent. makemkv backend checks ~/.MakeMKV/settings.conf for key.
+Re-run is safe/idempotent. Checks ~/.MakeMKV/settings.conf for key.
 EOF
 }
 
@@ -71,14 +66,6 @@ while [[ $# -gt 0 ]]; do
       IMAGE="$2"
       shift 2
       ;;
-    --backend)
-      BACKEND="$2"
-      shift 2
-      ;;
-    --setup-keys-only)
-      SETUP_KEYS_ONLY=true
-      shift
-      ;;
     --force-recreate)
       FORCE_RECREATE=true
       shift
@@ -93,16 +80,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Validate backend
-case "$BACKEND" in
-  free|makemkv) ;;
-  *) die "Invalid --backend value: '$BACKEND' (use free or makemkv)" ;;
-esac
-
 # Prereqs
 command_exists distrobox || die "distrobox required"
 command_exists podman || command_exists docker || die "podman/docker required"
-[[ "$SETUP_KEYS_ONLY" == "true" ]] || command_exists curl || die "curl required"
 
 # Device detection
 detect_devices() {
@@ -116,7 +96,7 @@ detect_devices() {
 }
 
 DEVICES=$(detect_devices)
-[[ -z "$DEVICES" && "$SETUP_KEYS_ONLY" != "true" ]] && log "WARNING: no optical or GPU devices found"
+[[ -z "$DEVICES" ]] && log "WARNING: no optical or GPU devices found"
 
 # Warn only on real access failure (-r/-w honors logind ACLs, not bare group
 # membership). Check /dev/sr* only; its optical sg sibling shares the same access.
@@ -140,57 +120,6 @@ GUI_FLAGS=""
 if [[ -d /dev/dri ]]; then
   GUI_FLAGS=" --group-add video"  # helps dri access for video decode/render on AMD/Intel
 fi
-
-setup_keys() {
-  local aacs_dir="${HOME}/.config/aacs"
-  local keydb_path="${aacs_dir}/KEYDB.cfg"
-
-  mkdir -p "$aacs_dir"
-
-  if [[ -f "$keydb_path" && "$FORCE_RECREATE" != "true" ]]; then
-    log "KEYDB exists, skipping"
-    return 0
-  fi
-
-  log "Downloading KEYDB..."
-
-  local tmp_zip="/tmp/keydb_$$.zip"
-  local tmp_dir="/tmp/keydb_extract_$$"
-
-  if ! curl -fL --progress-bar -o "$tmp_zip" \
-       "http://fvonline-db.bplaced.net/fv_download.php?lang=eng"; then
-    die "Failed to download KEYDB from fvonline-db. Check network or try again later."
-  fi
-
-  rm -rf "$tmp_dir"
-  mkdir -p "$tmp_dir"
-
-  if unzip -o "$tmp_zip" -d "$tmp_dir" >/dev/null 2>&1; then
-    # Find any .cfg file (usually keydb.cfg)
-    local found
-    found=$(find "$tmp_dir" -type f \( -iname "*.cfg" -o -iname "*keydb*" \) | head -n1 || true)
-    if [[ -n "$found" ]]; then
-      cp "$found" "$keydb_path"
-    else
-      # Fallback: try to extract first file that looks right
-      unzip -p "$tmp_zip" | head -c 100 > /dev/null && \
-        unzip -p "$tmp_zip" > "$keydb_path" || \
-        die "Could not locate KEYDB.cfg inside archive"
-    fi
-  else
-    # Some downloads may not be zip in future; try direct
-    log "Unzip failed..."
-    cp "$tmp_zip" "$keydb_path" 2>/dev/null || die "KEYDB extract failed"
-  fi
-
-  rm -rf "$tmp_zip" "$tmp_dir"
-  chmod 644 "$keydb_path" || true
-  log "KEYDB at $keydb_path"
-}
-
-[[ "$SETUP_KEYS_ONLY" == "true" ]] && { setup_keys; exit 0; }
-
-setup_keys
 
 # Container
 container_exists() {
@@ -223,51 +152,51 @@ run_in_box '
 
 run_in_box '
   set -euo pipefail
-  sudo dnf install -y mpv libbluray libaacs libbdplus \
+  sudo dnf install -y mpv libbluray \
     mesa-dri-drivers mesa-vulkan-drivers libva vulkan-loader \
     mesa-libGL mesa-libEGL libglvnd libglvnd-glx ffmpeg ffmpeg-libs \
     mesa-va-drivers-freeworld mesa-vulkan-drivers-freeworld
 '
 
-if [[ "$BACKEND" == "makemkv" ]]; then
-  log "Installing MakeMKV..."
-  run_in_box '
-    set -euo pipefail
-    sudo dnf install -y expat-devel ffmpeg-devel qt5-qtbase-gui qt5-qtbase-devel zlib-devel openssl-devel make gcc gcc-c++ pkg-config libcurl-devel
-    mkdir -p ~/makemkv-build && cd ~/makemkv-build
-    rm -rf makemkv-oss-* makemkv-bin-*
-    curl -fL -O "https://www.makemkv.com/download/makemkv-oss-'"$MAKEMKV_VER"'.tar.gz"
-    curl -fL -O "https://www.makemkv.com/download/makemkv-bin-'"$MAKEMKV_VER"'.tar.gz"
-    tar xf "makemkv-oss-'"$MAKEMKV_VER"'.tar.gz"
-    cd "makemkv-oss-'"$MAKEMKV_VER"'"
-    ./configure
-    make -j$(nproc)
-    sudo make install
-    cd ~/makemkv-build
-    tar xf "makemkv-bin-'"$MAKEMKV_VER"'.tar.gz"
-    cd "makemkv-bin-'"$MAKEMKV_VER"'"
-    # The bin Makefile aborts on an interactive EULA prompt; pre-creating its
-    # marker accepts it non-interactively (reliable where piping yes is not).
-    mkdir -p tmp
-    echo accepted > tmp/eula_accepted
-    make -j$(nproc)
-    mkdir -p tmp && echo accepted > tmp/eula_accepted
-    sudo make install
-    echo "MakeMKV build complete."
-    mkdir -p ~/.MakeMKV
-    [ -f ~/.MakeMKV/settings.conf ] || echo "[app]" > ~/.MakeMKV/settings.conf
-  '
-  run_in_box '
-    set -euo pipefail
-    LIBMMBD=$(find /usr -name "libmmbd.so.0*" 2>/dev/null | head -1)
-    if [[ -n "$LIBMMBD" ]]; then
-      sudo ln -sf "$LIBMMBD" /usr/lib64/libaacs.so.0
-      sudo ln -sf "$LIBMMBD" /usr/lib64/libbdplus.so.0
-    fi
-    true  # ensure this run_in_box always exits 0 under set -e
-  '
-  check_makemkv_key
-fi
+log "Installing MakeMKV..."
+run_in_box '
+  set -euo pipefail
+  sudo dnf install -y expat-devel ffmpeg-devel qt5-qtbase-gui qt5-qtbase-devel zlib-devel openssl-devel make gcc gcc-c++ pkg-config libcurl-devel
+  mkdir -p ~/makemkv-build && cd ~/makemkv-build
+  rm -rf makemkv-oss-* makemkv-bin-*
+  curl -fL -O "https://www.makemkv.com/download/makemkv-oss-'"$MAKEMKV_VER"'.tar.gz"
+  curl -fL -O "https://www.makemkv.com/download/makemkv-bin-'"$MAKEMKV_VER"'.tar.gz"
+  tar xf "makemkv-oss-'"$MAKEMKV_VER"'.tar.gz"
+  cd "makemkv-oss-'"$MAKEMKV_VER"'"
+  ./configure
+  make -j$(nproc)
+  sudo make install
+  cd ~/makemkv-build
+  tar xf "makemkv-bin-'"$MAKEMKV_VER"'.tar.gz"
+  cd "makemkv-bin-'"$MAKEMKV_VER"'"
+  # The bin Makefile aborts on an interactive EULA prompt; pre-creating its
+  # marker accepts it non-interactively (reliable where piping yes is not).
+  mkdir -p tmp
+  echo accepted > tmp/eula_accepted
+  make -j$(nproc)
+  mkdir -p tmp && echo accepted > tmp/eula_accepted
+  sudo make install
+  echo "MakeMKV build complete."
+  mkdir -p ~/.MakeMKV
+  [ -f ~/.MakeMKV/settings.conf ] || echo "[app]" > ~/.MakeMKV/settings.conf
+'
+run_in_box '
+  set -euo pipefail
+  # Packaged libaacs/libbdplus would overwrite the symlinks on dnf update.
+  for pkg in libaacs libbdplus; do
+    if rpm -q "$pkg" >/dev/null; then sudo dnf remove -y "$pkg"; fi
+  done
+  LIBMMBD=$(find /usr -name "libmmbd.so.0*" 2>/dev/null | head -1)
+  [[ -n "$LIBMMBD" ]] || { echo "libmmbd not found after MakeMKV install" >&2; exit 1; }
+  sudo ln -sf "$LIBMMBD" /usr/lib64/libaacs.so.0
+  sudo ln -sf "$LIBMMBD" /usr/lib64/libbdplus.so.0
+'
+check_makemkv_key
 
 # Launcher
 LAUNCHER_DIR="${HOME}/.local/bin"
@@ -304,11 +233,11 @@ $have_url || mpv_args+=("bd://")
 # Cache/buffer flags absorb optical-read slowdowns: bd:// is treated as local
 # so the cache is off by default. Force it on with a large read-ahead buffer,
 # and if it still underruns, pause and rebuild a cushion instead of stuttering.
-exec distrobox enter "$CONTAINER" -- mpv \
+distrobox enter "$CONTAINER" -- mpv \
   --vo=gpu-next \
   --hwdec=auto \
   --gpu-context=auto \
-  --no-terminal \
+  --quiet \
   --audio-device=auto \
   --force-window=immediate \
   --fs \
@@ -320,6 +249,14 @@ exec distrobox enter "$CONTAINER" -- mpv \
   --cache-pause-wait=3 \
   --cache-pause-initial=yes \
   "${mpv_args[@]}"
+status=$?
+
+# libmmbd's helper outlives an mpv that dies uncleanly and keeps the drive busy.
+for pid in $(pgrep -u "$(id -u)" -f 'makemkvcon guiserver'); do
+  parent=$(ps -o comm= -p $(ps -o ppid= -p "$pid"))
+  [[ "$parent" == mpv || "$parent" == makemkv ]] || kill "$pid"
+done
+exit $status
 LAUNCHER_EOF
 
 sed -i "s|__CONTAINER_NAME__|$CONTAINER_NAME|g" "$LAUNCHER_PATH"
@@ -328,8 +265,7 @@ chmod +x "$LAUNCHER_PATH"
 log "Setup complete!"
 cat <<EOF
 Container: ${CONTAINER_NAME} (image: $IMAGE)
-Backend: $BACKEND
-KEYDB: ~/.config/aacs/KEYDB.cfg
+Backend: MakeMKV (libmmbd)
 
 Enter: distrobox enter $CONTAINER_NAME
 Play:  play-bluray                              # defaults to --bluray-device=/dev/sr0 bd://

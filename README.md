@@ -1,9 +1,8 @@
 # distrobox-bluray-player
 
-Blu-ray player via distrobox (mpv + optional MakeMKV backend).
+Blu-ray and 4K UHD Blu-ray player via distrobox (mpv + MakeMKV's libmmbd).
 
-- Free backend: libaacs + libbdplus + KEYDB.cfg
-- MakeMKV backend: optional, uses libmmbd
+- Decryption via MakeMKV's libmmbd (AACS 1.0/2.0, BD+)
 - All packages inside container (no base OS changes)
 
 ## Quick Start
@@ -14,8 +13,6 @@ cd distrobox-bluray-player
 chmod +x setup-bluray-player.sh
 ./setup-bluray-player.sh
 ```
-
-See below for options like `--backend makemkv`.
 
 ## Prerequisites
 
@@ -58,31 +55,18 @@ if omitted; any other arguments pass through to mpv and override the defaults.
 |-------------------------|----------------------------------------------------------|
 | `--container-name NAME` | Name of the distrobox (default: `bazzite-bluray`)        |
 | `--image IMAGE`         | Container base image                                     |
-| `--backend free\|makemkv` | Decryption backend (default: `free`); `makemkv` installs+activates MakeMKV |
-| `--setup-keys-only`     | Only (re)download `KEYDB.cfg` on the host                |
 | `--force-recreate`      | Remove and recreate the container                        |
 | `--help`                | Show help                                                |
 
 Re-running the script is safe and mostly idempotent.
 
-## Backends
+## Decryption
 
-### Free (default)
-`libaacs` + `libbdplus` + `KEYDB.cfg` (in `~/.config/aacs`).
-
-Update keys: `./setup-bluray-player.sh --setup-keys-only --force-recreate`
-
-> **Standard (1080p) Blu-ray only.** `libaacs` is AACS 1.0; 4K UHD discs use AACS 2.0,
-> which it cannot decrypt — the title never starts regardless of KEYDB. UHD requires
-> `--backend makemkv` (LibreDrive).
-
-### MakeMKV
-Install + activate:
-```bash
-./setup-bluray-player.sh --backend makemkv
-```
-
-Uses `libmmbd` symlink. To disable: remove the symlinks inside container and reinstall libaacs.
+The script builds MakeMKV in the container and symlinks its `libmmbd` over
+`libaacs.so.0` and `libbdplus.so.0`, so libbluray decrypts through MakeMKV. This
+handles 4K UHD (AACS 2.0, via a LibreDrive-capable drive) as well as 1080p discs.
+The distro `libaacs`/`libbdplus` packages are removed so a `dnf update` can't
+restore them over the symlinks.
 
 ## Desktop Integration (optional)
 ```bash
@@ -104,15 +88,13 @@ JDK; `AGENTS.md` documents that path if we ever switch players.
 - Check: `ls /dev/sr* /dev/sg* /dev/dri /dev/nvidia*`
 - NVIDIA: script auto uses `--nvidia` (pair with host nvidia-ctk for best results).
 
-**Missing AACS config**
-- Check `~/.config/aacs/KEYDB.cfg` (uppercase). Re-run `--setup-keys-only --force-recreate`.
-
-**Title never starts on the free backend**
-- 4K UHD disc? Expected — `libaacs` can't do AACS 2.0; use `--backend makemkv`.
-- 1080p disc? Refresh KEYDB (`--setup-keys-only --force-recreate`) or use `--backend makemkv`; check the error with `BD_DEBUG_MASK=0x90 mpv -v --bluray-device=/dev/sr0 bd://`.
+**Title never starts**
+- Check the libmmbd symlink: `distrobox enter bazzite-bluray -- ls -l /usr/lib64/libaacs.so.0`. Re-run the script if it isn't `libmmbd`.
+- Check the MakeMKV key, and that MakeMKV itself reads the disc: `distrobox enter bazzite-bluray -- makemkvcon info disc:0`.
+- See the error with `BD_DEBUG_MASK=0x90 mpv -v --bluray-device=/dev/sr0 bd://`.
 
 **MakeMKV needs key / license**
-- Script checks/prompts for key during `--backend makemkv`.
+- Script checks/prompts for key during setup.
 - Get key: https://www.makemkv.com/forum2/viewtopic.php?f=5&t=1053
 - License pre-accepted on install.
 
@@ -137,7 +119,7 @@ Window appears → display works, issue is GPU/VO context (try `--vo=x11` under 
 
 ## Updating
 
-Re-run with desired flags. Use `--force-recreate` for clean container or fresh KEYDB.
+Re-run with desired flags. Use `--force-recreate` for a clean container.
 
 ## Contributing
 
@@ -147,16 +129,16 @@ and documentation style.
 
 ## Files / Credits
 
-- Container, `~/.config/aacs/KEYDB.cfg`, `~/.local/bin/play-bluray`, MakeMKV build artifacts.
+- Container, `~/.local/bin/play-bluray`, MakeMKV build artifacts.
 
-Sources: Arch Wiki (Blu-ray), fvonline-db KEYDB, MakeMKV forum, Bazzite docs.
+Sources: Arch Wiki (Blu-ray), MakeMKV forum, Bazzite docs.
 
 ## Legal
 
 The MIT license covers only this repository's own files — the setup script and
 docs. It grants no rights to, and does not alter the license of, the third-party
-software the script downloads, builds, or installs (MakeMKV, libaacs/libbdplus,
-ffmpeg, KEYDB.cfg, etc.); each keeps its own license and terms. This project
+software the script downloads, builds, or installs (MakeMKV, ffmpeg,
+etc.); each keeps its own license and terms. This project
 ships none of them and no decryption keys.
 
 Circumventing copy protection is regulated differently by jurisdiction (e.g.

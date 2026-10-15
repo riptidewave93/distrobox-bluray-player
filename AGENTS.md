@@ -13,9 +13,9 @@ script, `setup-bluray-player.sh`, is the entire implementation.
 
 Components:
 - **mpv** with the `bd://` protocol (via libbluray).
-- **Decryption backend**, selected by `--backend`:
-  - `free` (default): `libaacs` + `libbdplus` + a downloaded `KEYDB.cfg`.
-  - `makemkv`: `libmmbd`, symlinked over the AACS/BD+ libraries.
+- **Decryption** via MakeMKV's `libmmbd`, symlinked over the AACS/BD+ sonames.
+  This is the only backend. The old `free` one (`libaacs` + `KEYDB.cfg`) was
+  dropped because it is AACS 1.0 only and can't play 4K UHD.
 - GPU + optical drive passthrough for hardware-decoded playback on Wayland.
 
 ## Design goals
@@ -34,7 +34,6 @@ AGENTS.md                # this file
 ```
 
 The script generates, but does not ship:
-- `~/.config/aacs/KEYDB.cfg` (host)
 - `~/.local/bin/play-bluray` (host launcher)
 - `~/.MakeMKV/settings.conf` (host, when a key is provided)
 - `~/makemkv-build/` (in container, transient)
@@ -45,7 +44,7 @@ The script generates, but does not ship:
 
 The host handles anything needing real device visibility or user home files:
 device detection (`/dev/sr*`, `/dev/sg*`, `/dev/dri`, `/dev/nvidia*`), container
-creation, KEYDB download, the `play-bluray` wrapper, the MakeMKV key prompt
+creation, the `play-bluray` wrapper, the MakeMKV key prompt
 (`check_makemkv_key`), and argument parsing.
 
 The container (via `run_in_box`) handles all `dnf`/rpmfusion work, the MakeMKV
@@ -68,27 +67,27 @@ cd "makemkv-oss-'"$MAKEMKV_VER"'"
 Every `run_in_box` body starts with `set -euo pipefail`. Preserve this quoting
 pattern when editing container blocks.
 
-### Backend switching
+### libmmbd symlinks
 
-`--backend makemkv` runs a **separate** `run_in_box` after the build to point the
-AACS/BD+ sonames at libmmbd:
+A **separate** `run_in_box` after the build removes the distro `libaacs` and
+`libbdplus` packages, then points the AACS/BD+ sonames at libmmbd:
 
 ```bash
 sudo ln -sf "$LIBMMBD" /usr/lib64/libaacs.so.0
 sudo ln -sf "$LIBMMBD" /usr/lib64/libbdplus.so.0
 ```
 
-Switching back to `free` means removing those symlinks and reinstalling the real
-libs. `--backend makemkv` is what installs and activates MakeMKV; `free` (the
-default) installs neither.
+The packages own `libaacs.so.0`/`libbdplus.so.0`, so leaving them installed lets
+any `dnf update` of them silently restore the real libs. Nothing in the container
+depends on them (libbluray `dlopen`s the sonames). A missing libmmbd fails setup,
+since without it there is no decryption at all.
 
 ## Configuration
 
 ```bash
 CONTAINER_NAME="bazzite-bluray"
 IMAGE="registry.fedoraproject.org/fedora-toolbox:44"
-BACKEND="free"
-MAKEMKV_VER="1.18.4"   # must match https://www.makemkv.com/download/
+MAKEMKV_VER="2.0.0"    # must match https://www.makemkv.com/download/
 ```
 
 `MAKEMKV_VER` is maintained by hand — the website tarballs are not discoverable
@@ -97,16 +96,15 @@ major version can break the MakeMKV build step.
 
 ## Execution flow
 
-1. Parse args, validate `BACKEND`, check prereqs (`distrobox`, `podman`/`docker`, `curl`).
-2. `setup_keys()` — download `KEYDB.cfg`. `--setup-keys-only` exits here.
-3. Detect devices → build `--device` flags.
-4. Create the container (with `--nvidia` and device flags) if missing.
+1. Parse args, check prereqs (`distrobox`, `podman`/`docker`).
+2. Detect devices → build `--device` flags.
+3. Create the container (with `--nvidia` and device flags) if missing.
    `--force-recreate` removes it first.
-5. Install core packages (mpv, libbluray stack, Mesa drivers, RPM Fusion ffmpeg).
-6. If `--backend makemkv`: build + install MakeMKV (oss then bin), create libmmbd
-   symlinks, then `check_makemkv_key()` on host.
-7. Write the `play-bluray` wrapper.
-8. Print summary.
+4. Install core packages (mpv, libbluray, Mesa drivers, RPM Fusion ffmpeg).
+5. Build + install MakeMKV (oss then bin), remove `libaacs`/`libbdplus`, create
+   libmmbd symlinks, then `check_makemkv_key()` on host.
+6. Write the `play-bluray` wrapper.
+7. Print summary.
 
 ## Gotchas and rules
 
@@ -119,12 +117,13 @@ major version can break the MakeMKV build step.
 - **No window, audio only:** VO/display problem — pass `--vo=gpu-next --gpu-context=auto --force-window=immediate` (use `auto`, never hardcoded `=wayland`, which hard-fails to audio-only). Isolate with `--vo=wlshm`.
 - **Black window, audio plays:** missing HEVC decoder. Fedora's `ffmpeg-free`/`mesa-va-drivers` strip it; install RPM Fusion `ffmpeg ffmpeg-libs` + `mesa-*-freeworld` via `dnf install --allowerasing` (not `swap`, to stay idempotent). mpv logs `Failed to initialize a decoder for codec 'hevc'` even with `--hwdec=no`.
 - **`play-bluray` default args:** the wrapper defaults `--bluray-device=/dev/sr0` and `bd://` when the user omits them, and passes everything else through to mpv. The default device is **prepended** (not appended) so it always precedes any `bd://` URL — bd:// fails if the device option comes after it.
+- **`play-bluray` exits silently:** `--no-terminal` swallows every mpv error. The wrapper uses `--quiet` instead (no status line, errors still print).
+- **Can't eject after playback:** libmmbd runs `makemkvcon guiserver` as an mpv child holding `/dev/sr0` + `/dev/sg1`. A clean mpv quit stops it, but SIGKILL/crash orphans it (`--pid host`, reparented to `systemd --user`) and eject stays busy. The wrapper kills orphaned helpers after mpv exits, sparing ones whose parent is still mpv or the MakeMKV GUI. The tray showing locked is normal: udev's `cdrom_id --lock-media` holds it so the button raises an eject request.
 - **Read-slowdown buffering:** `bd://` is treated as local, so mpv's cache is off by default and a slow read starves the decoder. The wrapper forces `--cache=yes` (load-bearing — the rest are no-ops without it) plus a large forward buffer and `--cache-pause-*` to rebuffer on underrun. Flags precede the passthrough args so users can override.
 - **Drive disconnects mid-playback (USB, not disc):** `dmesg` `hostbyte=DID_ERROR` → `usb ... USB disconnect` → re-enumeration (no `Sense Key`/`Medium Error`) is the drive dropping off the bus, not a read error. External slim BD drives brown out under load — a power/cable/port fix (Y-cable, powered hub, rear/USB-2 port, `usbcore.autosuspend=-1`), not software. Already `usb-storage` (BOT) not UAS, so the `usb-storage.quirks` workaround doesn't apply.
-- **Stutter from split-lock throttling (makemkv backend):** repeated `split lock detection: ... bus_lock trap` from a MakeMKV thread means the kernel is throttling it as a penalty — that throttle is the stutter. Host fix `kernel.split_lock_mitigate=0`; stays out of the script (no base-OS changes).
-- **`No protocol handler ... bd://`:** libaacs/libbdplus (or their libmmbd replacements) missing, or the disc needs an absent key — makemkv backend + symlinks + valid key is the usual fix.
-- **KEYDB.cfg:** host path `~/.config/aacs/KEYDB.cfg` (exact case); from `http://fvonline-db.bplaced.net/fv_download.php?lang=eng`; refresh with `--setup-keys-only --force-recreate`. Newer discs fail with AACS errors until it's updated.
-- **MakeMKV key:** `check_makemkv_key()` (host, only under `--backend makemkv`) checks `^app_Key` in `~/.MakeMKV/settings.conf` and prompts; the build pre-creates a skeleton.
+- **Stutter from split-lock throttling:** repeated `split lock detection: ... bus_lock trap` from a MakeMKV thread means the kernel is throttling it as a penalty — that throttle is the stutter. Host fix `kernel.split_lock_mitigate=0`; stays out of the script (no base-OS changes).
+- **`No protocol handler ... bd://`:** the libmmbd symlinks are missing or the MakeMKV key is invalid. Re-run setup and check the key.
+- **MakeMKV key:** `check_makemkv_key()` (host) checks `^app_Key` in `~/.MakeMKV/settings.conf` and prompts; the build pre-creates a skeleton.
 
 ## Disc menus (not shipped — VLC + legacy JDK recipe)
 
@@ -163,23 +162,23 @@ distrobox enter bazzite-bluray -- mpv --vo=gpu-next --hwdec=auto \
 
 # Inside the container
 makemkvcon info disc:0
-ls -l /usr/lib64/libaacs*   # should point at libmmbd under the makemkv backend
+ls -l /usr/lib64/libaacs*   # should point at libmmbd
 ```
 
 Checklist when playback is broken:
 1. Devices visible on host? `ls -l /dev/sr* /dev/dri /dev/nvidia*`
 2. Devices visible in container? `distrobox enter ... -- ls -l /dev/sr0 /dev/dri`
-3. Correct backend active? `ls -l /usr/lib64/libaacs.so.0`
-4. KEYDB present? `ls -l ~/.config/aacs/KEYDB.cfg`
-5. MakeMKV key present (makemkv backend)? `grep app_Key ~/.MakeMKV/settings.conf`
-6. mpv VO/hwdec flags in use?
-7. NVIDIA: host has `nvidia-container-toolkit` and container created with `--nvidia`?
+3. libmmbd active? `ls -l /usr/lib64/libaacs.so.0`
+4. MakeMKV key present? `grep app_Key ~/.MakeMKV/settings.conf`
+5. mpv VO/hwdec flags in use?
+6. NVIDIA: host has `nvidia-container-toolkit` and container created with `--nvidia`?
 
 ## Testing
 
 - Use `--force-recreate` during development; recreate the container after editing
   device or container-creation logic.
-- Test both backends (`--backend free` and `--backend makemkv`).
+- Re-run against an existing container that still has `libaacs` installed and
+  confirm the symlinks survive.
 - Verify the generated `play-bluray` wrapper contains the gpu-next flags.
 - Confirm `set -e` actually halts the MakeMKV build on failure — the "complete"
   message must not appear if an earlier step failed.
@@ -188,8 +187,7 @@ Checklist when playback is broken:
 
 - No disc menus (HDMV or BD-J): mpv does title playback only. A VLC + legacy-JDK
   path works if ever needed — see "Disc menus" above.
-- **Free backend is AACS 1.0 only — no 4K UHD.** `libaacs` can't decrypt AACS 2.0 (all UHD discs); the title never starts regardless of KEYDB. Architectural, not a bug. UHD needs `--backend makemkv` (LibreDrive). The default `free` means UHD users hit this silently.
-- Very new discs may need a fresh MakeMKV beta key or updated KEYDB.
+- Very new discs may need a fresh MakeMKV beta key or a newer `MAKEMKV_VER`.
 - Assumes an x86_64 Fedora toolbox image.
 - `MAKEMKV_VER` must be bumped manually.
 
@@ -204,7 +202,6 @@ Checklist when playback is broken:
 
 - MakeMKV download / version: https://www.makemkv.com/download/
 - MakeMKV free keys: https://www.makemkv.com/forum2/viewtopic.php?f=5&t=1053
-- KEYDB source: http://fvonline-db.bplaced.net/
 - distrobox: https://distrobox.it/
 - Arch Wiki "Blu-ray"
 
