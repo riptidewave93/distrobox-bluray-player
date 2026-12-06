@@ -234,6 +234,15 @@ if [[ "$have_url" == "false" ]]; then
   mpv_args+=("bd://")
 fi
 
+# mpv under gamescope is an X11 client and never sends Steam the D-Bus idle inhibit, so hold one for it.
+python3 -c '
+from gi.repository import Gio, GLib
+Gio.bus_get_sync(Gio.BusType.SESSION).call_sync("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver",
+    "org.freedesktop.ScreenSaver", "Inhibit", GLib.Variant("(ss)", ("play-bluray", "Playing Blu-ray")),
+    None, Gio.DBusCallFlags.NONE, -1, None)
+GLib.MainLoop().run()' 2>/dev/null &
+inhibit_pid=$!
+
 # bd:// counts as local so mpv's cache is off: force it on with a big read-ahead and rebuffer on underrun.
 distrobox enter "$CONTAINER" -- mpv \
   --vo=gpu-next \
@@ -252,6 +261,7 @@ distrobox enter "$CONTAINER" -- mpv \
   --cache-pause-initial=yes \
   "${mpv_args[@]}"
 status=$?
+kill "$inhibit_pid" 2>/dev/null
 
 # libmmbd's helper outlives an mpv that dies uncleanly and keeps the drive busy.
 for pid in $(pgrep -u "$(id -u)" -f 'makemkvcon guiserver'); do

@@ -43,6 +43,7 @@ The wrapper in `~/.local/bin/play-bluray` (ensure it's in PATH) adds the
 gpu-next/hwdec render flags. Its cache/buffer flags read ahead, so a slow disc
 buffers instead of stuttering. It supplies `--bluray-device=/dev/sr0` and `bd://`
 if omitted. Any other arguments pass through to mpv and override the defaults.
+It also keeps the screen awake while mpv is open, including in Steam Game Mode.
 
 ### Rendering
 
